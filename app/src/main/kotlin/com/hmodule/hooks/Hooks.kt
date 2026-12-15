@@ -64,6 +64,7 @@ object Hooks {
     private val controlVisibility = ControlVisibilityManager { block -> internalViewMutation { block() } }
     private val playbackDrawer = PlaybackDrawer(::controlPolicy, ::toggleCleanScreen) { showPanel(null) }
     private val nativePlaybackDrawer = NativePlaybackDrawer(::controlPolicy) { showPanel(null) }
+    private var composePlaybackDrawer: com.hmodule.controls.ComposePlaybackDrawer? = null
 
     private fun controlPolicy(): ControlPolicy = ControlPolicy(
         gMasterOn, gControlOn && featureEnabled("controls"), controlSettings?.selected() ?: emptySet(),
@@ -91,6 +92,41 @@ object Hooks {
         "com.dragon.read.component.shortvideo.impl.seriesdetail.ShortSeriesDetailActivity",
         "com.dragon.read.component.shortvideo.impl.albumdetail.VideoAlbumDetailActivity",
     )
+
+    private val navigationDrawSync = java.util.WeakHashMap<View, com.hmodule.controls.BeforeDrawViewSync>()
+
+    private fun prepareNavigationBeforeDraw(activity: Activity?) {
+        if (activity?.javaClass?.name != "com.dragon.read.pages.main.MainFragmentActivity") return
+        val root = activity.window.decorView
+        if (navigationDrawSync.containsKey(root)) return
+        val names = gNames.controlTargets.filterValues { it == ControlTarget.TOP_TABS.key }.keys +
+            gNames.mainNavNames + setOf("bottom_bar_layout", "bottom_tab_layout", "top_tab_layout", "top_tabs")
+        val ids = names.mapNotNull { name ->
+            root.resources.getIdentifier(name, "id", gPkg).takeIf { it != 0 }
+        }.toSet()
+        val targets = hashMapOf<Int, java.lang.ref.WeakReference<View>>()
+        // The observer only visits the small navigation/tab subtrees after layout
+        // changes. It never scans the video hierarchy on each animation frame.
+        navigationDrawSync[root] = com.hmodule.controls.BeforeDrawViewSync(root) { drawnRoot ->
+            if (gCurrentActivity?.window?.decorView === drawnRoot && controlEffectsActive()) try {
+                controlVisibility.policy = controlPolicy().forPage(gPlayerPageActive)
+                controlVisibility.profileId = gNames.profileId
+                controlVisibility.resourceOverrides = gNames.controlTargets
+                controlVisibility.mainNavNames = gNames.mainNavNames.toSet()
+                for (id in ids) {
+                    val cached = targets[id]?.get()?.takeIf { it.rootView === drawnRoot }
+                    val target = cached ?: drawnRoot.findViewById<View>(id)?.also {
+                        targets[id] = java.lang.ref.WeakReference(it)
+                    } ?: continue
+                    controlVisibility.sync(target)
+                    if (gControlOn && !controlVisibility.policy.allChannels &&
+                        controlVisibility.policy.hiddenChannels.isNotEmpty()) {
+                        for (pager in controlVisibility.channelPagers(target)) refreshChannelPager?.invoke(pager)
+                    }
+                }
+            } catch (e: Throwable) { LogUtil.error("绘制前导航精简", e) }
+        }
+    }
 
     private fun toggleCleanScreen() {
         if (!featureEnabled("playback") || !featureEnabled("controls")) {
@@ -336,8 +372,6 @@ object Hooks {
     private var appCtx: Context? = null
     private var gIsNight = false
     private var gSettingsActivity: Activity? = null
-    private val gGuoPlusBtnTag = "GUOPLUS_BTN_TAG"
-    private val gGuoPlusSettingsWrapperTag = "GUOPLUS_SETTINGS_WRAPPER_TAG"
 
 
     private val seedIds = intArrayOf(
@@ -2915,338 +2949,18 @@ object Hooks {
     }
     private fun openPanel() { mainHandler.post { showPanel(gCurrentActivity) } }
 
-    private fun findNativeSettingsContainer(root: View?): ViewGroup? {
-        if (root !is ViewGroup) return null
-        var best: ViewGroup? = null
-        var bestScore = Int.MIN_VALUE
-        fun walk(group: ViewGroup, depth: Int) {
-            if (depth > 9) return
-            val name = group.javaClass.name
-            val isRecycler = name.contains("RecyclerView") || name.contains("ListView")
-            val isVerticalLinear = group is LinearLayout && group.orientation == LinearLayout.VERTICAL
-            if (!isRecycler && isVerticalLinear && group.childCount in 2..40) {
-                var textCount = 0
-                var clickableCount = 0
-                for (i in 0 until group.childCount) {
-                    val child = group.getChildAt(i)
-                    if (child is TextView) textCount++
-                    if (child.isClickable) clickableCount++
-                    if (child is ViewGroup) {
-                        for (j in 0 until child.childCount) if (child.getChildAt(j) is TextView) { textCount++; break }
-                    }
-                }
-                val widthOk = group.width <= 0 || group.width >= actWidthPx(group.context) * 0.72f
-                val score = textCount * 3 + clickableCount * 2 + group.childCount - depth * 2 + if (widthOk) 8 else 0
-                if (textCount >= 2 && score > bestScore) {
-                    best = group
-                    bestScore = score
-                }
-            }
-            for (i in 0 until group.childCount) {
-                val child = group.getChildAt(i)
-                if (child is ViewGroup && !child.javaClass.name.contains("RecyclerView")) walk(child, depth + 1)
-            }
-        }
-        walk(root, 0)
-        return best
-    }
-
-    private fun actWidthPx(ctx: Context): Int = try {
-        ctx.resources.displayMetrics.widthPixels
-    } catch (_: Throwable) { 1080 }
-
-    private fun setFieldValue(instance: Any, fieldName: String, value: Any?): Boolean {
-        var clazz: Class<*>? = instance.javaClass
-        while (clazz != null) {
-            try {
-                clazz.getDeclaredField(fieldName).apply { isAccessible = true }.set(instance, value)
-                return true
-            } catch (_: Throwable) {}
-            clazz = clazz.superclass
-        }
-        return false
-    }
-
-    private fun callNoArgMethod(instance: Any, methodName: String): Any? {
-        var clazz: Class<*>? = instance.javaClass
-        while (clazz != null) {
-            try {
-                val method = clazz.declaredMethods.firstOrNull { it.name == methodName && it.parameterCount == 0 }
-                if (method != null) {
-                    method.isAccessible = true
-                    return method.invoke(instance)
-                }
-            } catch (_: Throwable) {}
-            clazz = clazz.superclass
-        }
-        return null
-    }
-
-    private data class NativeSettingsSpec(
-        val listMethods: Set<String>,
-        val itemClass: String,
-        val clickClass: String,
-        val checkedClass: String?,
-        val style: String,
-    )
-
-    private fun nativeSettingsSpec(): NativeSettingsSpec = when {
-        !featureEnabled("settings") || gNames.profileId.startsWith("COMPAT-") || gNames.profileId == "UNSUPPORTED" -> NativeSettingsSpec(emptySet(), "", "", null, "")
-        gPkg == TargetNames.OVERSEA_PACKAGE -> NativeSettingsSpec(
-            listMethods = setOf("e1", "f1"),
-            itemClass = "vr5.e",
-            clickClass = "vr5.b",
-            checkedClass = null,
-            style = "oversea-arrow",
-        )
-        gNames.settingsItemClass.isNotBlank() -> NativeSettingsSpec(
-            listMethods = gNames.settingsListMethods.toSet(), itemClass = gNames.settingsItemClass,
-            clickClass = gNames.settingsClickClass, checkedClass = null, style = gNames.settingsStyle,
-        )
-        gNames.profileId == "CN-7.3.3.18" -> NativeSettingsSpec(
-            listMethods = setOf("X0", "Y0"),
-            itemClass = "mz5.e",
-            clickClass = "mz5.b",
-            checkedClass = "mz5.c",
-            style = "atomic-arrow",
-        )
-        gNames.profileId == "CN-7.3.2.32" -> NativeSettingsSpec(
-            listMethods = setOf("c1", "d1"),
-            itemClass = "qv5.e",
-            clickClass = "qv5.b",
-            checkedClass = "qv5.c",
-            style = "grouped-atomic-arrow",
-        )
-        else -> NativeSettingsSpec(
-
-            listMethods = setOf("c1", "d1"),
-            itemClass = "pv5.e",
-            clickClass = "pv5.b",
-            checkedClass = "pv5.c",
-            style = "grouped-atomic-arrow",
-        )
-    }
-
-    private fun injectNativeSettingsList(
-        listObj: Any?,
-        classLoader: ClassLoader,
-        spec: NativeSettingsSpec = nativeSettingsSpec(),
-    ): Boolean {
-        val list = listObj as? MutableList<Any?> ?: return false
-        try {
-            for (item in list) {
-                if (item == null) continue
-                val title = findFieldValue(item, "e")?.toString()
-                if (title == "模块设置") return true
-            }
-
-            val itemClass = Class.forName(spec.itemClass, false, classLoader)
-            val ctor = itemClass.declaredConstructors.firstOrNull { it.parameterCount == 0 } ?: return false
-            ctor.isAccessible = true
-            val item = ctor.newInstance()
-            if (!setFieldValue(item, "e", "模块设置")) return false
-            setFieldValue(item, "f", null)
-
-            when (spec.style) {
-                "oversea-arrow" -> {
-
-                    setFieldValue(item, "i", true)
-                    setFieldValue(item, "k", true)
-                }
-                "grouped-atomic-arrow" -> {
-
-                    setFieldValue(item, "i", true)
-                    setFieldValue(item, "a", true)
-                    setFieldValue(item, "b", true)
-                    setFieldValue(item, "c", true)
-                    setFieldValue(item, "o", null)
-                }
-                else -> {
-
-                    setFieldValue(item, "i", true)
-                    setFieldValue(item, "o", null)
-                }
-            }
-
-            list.add(0, item)
-            LogUtil.info("原生设置数据项已注入: ${spec.itemClass} / index=0 / profile=${gNames.profileId}")
-            return true
-        } catch (e: Throwable) {
-            LogUtil.warn("原生设置数据项注入失败(${spec.itemClass}): $e")
-            return false
-        }
-    }
-
-    private fun boundSettingsTitle(clickHost: Any): String? {
-        return try {
-            val holder = findFieldValue(clickHost, "a") ?: return null
-            val data = callNoArgMethod(holder, "getBoundData") ?: return null
-            findFieldValue(data, "e")?.toString()
-        } catch (_: Throwable) { null }
-    }
-
-    private fun nearestSettingsTextColor(root: View?, fallback: Int): Int {
-        if (root == null) return fallback
-        if (root is TextView) {
-            val text = try { root.text?.toString().orEmpty() } catch (_: Throwable) { "" }
-            if (text.isNotBlank() && root.textSize > 12f) return try { root.currentTextColor } catch (_: Throwable) { fallback }
-        }
-        if (root is ViewGroup) for (i in 0 until root.childCount) {
-            val c = nearestSettingsTextColor(root.getChildAt(i), fallback)
-            if (c != fallback) return c
-        }
-        return fallback
-    }
-
-    private fun makeNativeSettingsEntry(act: Activity, parent: ViewGroup): View {
-        val p = panelPalette(act)
-        val textColor = nearestSettingsTextColor(parent, p.text)
-        return LinearLayout(act).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(act, 18f), 0, dp(act, 16f), 0)
-            minimumHeight = dp(act, 56f)
-            tag = gGuoPlusBtnTag
-            isClickable = true
-            isFocusable = true
-            try {
-                val tv = android.util.TypedValue()
-                if (act.theme.resolveAttribute(android.R.attr.selectableItemBackground, tv, true) && tv.resourceId != 0) {
-                    setBackgroundResource(tv.resourceId)
-                } else {
-                    background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
-                }
-            } catch (_: Throwable) {
-                background = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
-            }
-            addView(TextView(act).apply {
-                text = "模块设置"
-                textSize = 15f
-                setTextColor(textColor)
-                includeFontPadding = false
-                gravity = Gravity.CENTER_VERTICAL
-            }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f))
-            addView(TextView(act).apply {
-                text = "›"
-                textSize = 25f
-                setTextColor(p.textSecondary)
-                includeFontPadding = false
-                gravity = Gravity.CENTER
-            }, LinearLayout.LayoutParams(dp(act, 30f), ViewGroup.LayoutParams.MATCH_PARENT))
-            setOnClickListener { showPanel(gSettingsActivity ?: gCurrentActivity) }
-        }
-    }
-
-    private fun containsGuoPlusEntry(root: View?): Boolean {
-        if (root == null) return false
-        if (root.tag == gGuoPlusBtnTag) return true
-        if (root is TextView) {
-            val text = try { root.text?.toString()?.trim().orEmpty() } catch (_: Throwable) { "" }
-            if (text == "模块设置") return true
-        }
-        if (root is ViewGroup) for (i in 0 until root.childCount) if (containsGuoPlusEntry(root.getChildAt(i))) return true
-        return false
-    }
-
-    private fun isLikelySettingsActivity(act: Activity?): Boolean {
-        if (act == null) return false
-        val name = try { act.javaClass.name } catch (_: Throwable) { return false }
-        if (name == "com.dragon.read.component.biz.impl.mine.settings.SettingsActivity" ||
-            name == "com.dragon.read.component.biz.impl.mine.settings.KmpSettingsActivity") return true
-        val lower = name.lowercase()
-        return lower.startsWith("com.dragon.read") && lower.contains(".mine.") &&
-            (lower.endsWith("settingsactivity") || lower.endsWith("settingactivity"))
-    }
-
-    private fun installSettingsFooterFallback(act: Activity, content: ViewGroup): Boolean {
-        if (containsGuoPlusEntry(content)) return true
-        if (content.childCount <= 0) return false
-        try {
-
-            val oldChildren = ArrayList<Pair<View, ViewGroup.LayoutParams?>>(content.childCount)
-            for (i in 0 until content.childCount) {
-                val child = content.getChildAt(i)
-                oldChildren.add(child to child.layoutParams)
-            }
-            content.removeAllViews()
-
-            val wrapper = LinearLayout(act).apply {
-                orientation = LinearLayout.VERTICAL
-                tag = gGuoPlusSettingsWrapperTag
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            }
-            val stage = FrameLayout(act)
-            wrapper.addView(stage, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f
-            ))
-            for ((child, oldLp) in oldChildren) {
-                val lp = if (oldLp is FrameLayout.LayoutParams) oldLp else FrameLayout.LayoutParams(
-                    oldLp?.width ?: ViewGroup.LayoutParams.MATCH_PARENT,
-                    oldLp?.height ?: ViewGroup.LayoutParams.MATCH_PARENT,
-                )
-                stage.addView(child, lp)
-            }
-
-            val entry = makeNativeSettingsEntry(act, wrapper)
-
-            val divider = View(act).apply {
-                background = android.graphics.drawable.ColorDrawable(panelPalette(act).divider)
-            }
-            wrapper.addView(divider, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 1f)
-            ))
-            wrapper.addView(entry, LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 56f)
-            ))
-            content.addView(wrapper, ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
-            ))
-            LogUtil.info("设置页入口已使用固定布局 footer 兜底: children=${oldChildren.size}")
-            return true
-        } catch (e: Throwable) {
-            LogUtil.error("设置页 footer 兜底", e)
-            return false
-        }
-    }
-
-    private fun injectSettingsButton(act: Activity, allowFallback: Boolean = true) {
-        try {
-            if (act.isFinishing || !isLikelySettingsActivity(act)) return
-            val content = act.findViewById<ViewGroup>(android.R.id.content) ?: return
-            if (containsGuoPlusEntry(content)) return
-
-            val nativeContainer = findNativeSettingsContainer(content)
-            if (nativeContainer != null) {
-                val entry = makeNativeSettingsEntry(act, nativeContainer)
-                nativeContainer.addView(entry, ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(act, 56f),
-                ))
-                LogUtil.info("设置页入口已注入原生容器: ${nativeContainer.javaClass.name}")
-                return
-            }
-
-            if (allowFallback) installSettingsFooterFallback(act, content)
-        } catch (e: Exception) { LogUtil.error("设置页入口", e) }
-    }
-
     private fun scheduleSettingsEntryInjection(act: Activity?) {
-        if (!isLikelySettingsActivity(act)) return
-        val a = act ?: return
-        gSettingsActivity = a
-
-        val attempts = arrayOf(
-            150L to false,
-            550L to false,
-            1400L to false,
-            2800L to true,
-            4600L to true,
-        )
-        for ((delay, allowFallback) in attempts) {
-            mainHandler.postDelayed({
-                if (!a.isFinishing && isLikelySettingsActivity(a)) injectSettingsButton(a, allowFallback)
-            }, delay)
+        if (act == null || act.javaClass.name !in setOf(
+            "com.dragon.read.component.biz.impl.mine.settings.SettingsActivity",
+            "com.dragon.read.component.biz.impl.mine.settings.KmpRootSettingsActivity",
+        )) return
+        gSettingsActivity = act
+        act.window.decorView.post {
+            if (!act.isFinishing && !act.isDestroyed) {
+                try {
+                    com.hmodule.controls.SettingsHeaderEntry.attach(act) { showPanel(act) }
+                } catch (e: Throwable) { LogUtil.error("设置页果+入口", e) }
+            }
         }
     }
 
@@ -4348,8 +4062,8 @@ object Hooks {
             val emptyHeader = header.getConstructor(String::class.java, String::class.java, Boolean::class.javaPrimitiveType)
                 .newInstance("", "", true)
             val emptyGames = if (modernSidebar)
-                games.getConstructor(header, List::class.java, footer, Int::class.javaPrimitiveType)
-                    .newInstance(emptyHeader, emptyList<Any>(), null, 0)
+                games.getConstructor(header, List::class.java, footer, Int::class.javaPrimitiveType, String::class.java)
+                    .newInstance(emptyHeader, emptyList<Any>(), null, 0, "")
             else games.getConstructor(header, List::class.java, footer).newInstance(emptyHeader, emptyList<Any>(), null)
             val mask = com.hmodule.controls.HomeSidebarGameState(state, flag, emptyGames)
             val holder = Class.forName("com.dragon.read.leftslidepage.${if (modernSidebar) "q1" else "t"}", false, classLoader)
@@ -4357,10 +4071,11 @@ object Hooks {
             module.hook(constructor).setId("homeSidebarGameState")
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(Hooker { chain ->
                     val args = chain.args.toTypedArray()
-                    val getValue = state.getMethod("getValue")
-                    val index = args.indices.singleOrNull { i -> args[i]?.let { games.isInstance(getValue.invoke(it)) } == true }
-                    if (index != null) {
-                        args[index] = mask.wrap(args[index]!!)
+                    // Both verified layouts store game state in the fourth slot. It may
+                    // still contain null until the sidebar's asynchronous load completes.
+                    val native = args[3]
+                    if (native != null && state.isInstance(native)) {
+                        args[3] = mask.wrap(native)
                         chain.proceed(args)
                     } else chain.proceed()
                 })
@@ -4406,11 +4121,13 @@ object Hooks {
                         initPrefs(a.applicationContext)
                         appCtx = a.applicationContext
                         ensureReceiver(a.applicationContext)
+                        reconcileControlVisibilityHook?.invoke()
                     }
                 } catch (e: Exception) { LogUtil.error("Activity 创建时配置初始化失败", e) }
                 val result = chain.proceed()
                 try {
                     if (a != null) {
+                        prepareNavigationBeforeDraw(a)
                         syncStatusBar(a)
                         if (gMasterOn && gNavBarOff) applyNavBar(a) else showNavBar(a)
                         createNotification(a)
@@ -4443,6 +4160,8 @@ object Hooks {
                 val result = chain.proceed()
                 try {
                     if (a != null) {
+                        reconcileControlVisibilityHook?.invoke()
+                        prepareNavigationBeforeDraw(a)
                         syncStatusBar(a)
                         if (gMasterOn && gNavBarOff) applyNavBar(a) else showNavBar(a)
                         createNotification(a)
@@ -4476,60 +4195,10 @@ object Hooks {
             LogUtil.info("  ✓ onPause")
         } catch (e: Exception) { LogUtil.error("lifecycle", e) }
 
-        val settingsSpec = nativeSettingsSpec()
-        var nativeSettingsListHookCount = 0
-        for ((classIndex, settingsClassName) in listOf(
-            "com.dragon.read.component.biz.impl.mine.settings.SettingsActivity",
-            "com.dragon.read.component.biz.impl.mine.settings.KmpSettingsActivity",
-        ).withIndex()) {
-            try {
-                val settingsClass = Class.forName(settingsClassName, false, classLoader)
-                settingsClass.declaredMethods
-                    .filter { it.name in settingsSpec.listMethods && java.util.List::class.java.isAssignableFrom(it.returnType) }
-                    .forEachIndexed { methodIndex, method ->
-                        module.hook(method)
-                            .setId("nativeSettingsList_${classIndex}_$methodIndex")
-                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                            .intercept(Hooker { chain ->
-                                val result = chain.proceed()
-                                injectNativeSettingsList(result, classLoader, settingsSpec)
-                                result
-                            })
-                        nativeSettingsListHookCount++
-                        LogUtil.info("  ✓ native settings list $settingsClassName.${method.name} -> ${settingsSpec.itemClass}")
-                    }
-            } catch (_: Throwable) {}
-        }
-
-        try {
-            val clickClass = Class.forName(settingsSpec.clickClass, false, classLoader)
-            clickClass.declaredMethods.filter { it.name == "onClick" }.forEachIndexed { index, method ->
-                module.hook(method)
-                    .setId("nativeSettingsClick_$index")
-                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                    .intercept(Hooker { chain ->
-                        val host = chain.thisObject
-                        if (host != null && boundSettingsTitle(host) == "模块设置") {
-                            LogUtil.info("点击原生模块设置项 | ${settingsSpec.clickClass}")
-                            mainHandler.post { showPanel(gSettingsActivity ?: gCurrentActivity) }
-                            null
-                        } else chain.proceed()
-                    })
-            }
-            LogUtil.info("  ✓ native settings click ${settingsSpec.clickClass}")
-        } catch (e: Throwable) {
-            LogUtil.warn("  ${settingsSpec.clickClass} 设置点击 Hook 失败: $e")
-        }
-
-
-        if (nativeSettingsListHookCount == 0) {
-            LogUtil.warn("  原生设置列表 Hook 未找到 | profile=${gNames.profileId} | methods=${settingsSpec.listMethods}")
-        }
-
         var settingsHookCount = 0
         for ((index, settingsClassName) in listOf(
             "com.dragon.read.component.biz.impl.mine.settings.SettingsActivity",
-            "com.dragon.read.component.biz.impl.mine.settings.KmpSettingsActivity",
+            "com.dragon.read.component.biz.impl.mine.settings.KmpRootSettingsActivity",
         ).withIndex()) {
             try {
                 val c = Class.forName(settingsClassName, false, classLoader)
@@ -4655,6 +4324,27 @@ object Hooks {
 
         try {
             val viewClass = Class.forName("android.view.View", false, classLoader)
+            if (featureEnabled("drawer")) try {
+                val drawer = com.hmodule.controls.ComposePlaybackDrawer(classLoader, ::controlPolicy, ::toggleCleanScreen) {
+                    mainHandler.post { showPanel(null) }
+                }
+                module.hook(drawer.assembleMethod).setId("guoplusComposeDrawerPrepare")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(Hooker { chain ->
+                        val state = chain.proceed()
+                        if (gMasterOn) drawer.prepare(state) else state
+                    })
+                module.hook(drawer.renderMethod).setId("guoplusComposeDrawerRender")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(Hooker { chain ->
+                        if (drawer.owns(chain.getArg(0))) {
+                            drawer.render(chain.getArg(0)!!, chain.getArg(6)!!, (chain.getArg(2) as Number).toLong())
+                            null
+                        } else chain.proceed()
+                    })
+                composePlaybackDrawer = drawer
+                LogUtil.info("  ✓ Compose 播放抽屉入口")
+            } catch (_: ClassNotFoundException) {
+                // Older hosts use the native action list below.
+            } catch (e: Throwable) { LogUtil.warn("Compose 播放抽屉不可用: $e") }
             try {
             if (featureEnabled("drawer") && (gNames.nativeDrawer || gNames.profileId == "CN-7.3.2.32")) {
                 val actionClass = Class.forName(gNames.drawerActionClass, false, classLoader)
@@ -4684,6 +4374,7 @@ object Hooks {
                 val result = chain.proceed()
                 if (!gMasterOn || !featureEnabled("drawer")) return@ham result
                 val dialog = chain.thisObject as? Dialog
+                if (dialog != null) composePlaybackDrawer?.track(dialog)
                 if (dialog != null && !nativePlaybackDrawer.isPrepared(dialog)) {
                     if (dialog.isShowing && shortVideoHolderSnapshot().any { isShortVideoHolderVisible(it.first) }) {
                         dialog.window?.decorView?.let {

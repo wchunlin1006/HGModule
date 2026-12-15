@@ -11,8 +11,8 @@ android {
         applicationId 'com.hmodule'
         minSdk 29
         targetSdk 34
-        versionCode 5
-        versionName "v1.2.1"
+        versionCode 6
+        versionName "v1.2.2"
         buildConfigField 'long', 'BUILD_TIME_MS', "${System.currentTimeMillis()}L"
 
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'

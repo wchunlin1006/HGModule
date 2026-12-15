@@ -4,6 +4,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class HomeSidebarGameStateTest {
+    @Test fun initiallyEmptySidebarStillMasksGamesLoadedLaterAndRestoresLatestValue() {
+        val flag = ObservableState(true)
+        val empty = Any()
+        val native = ObservableState(null)
+        val mask = HomeSidebarGameState(State::class.java, flag, empty)
+        val presented = mask.wrap(native) as State
+        assertSame(empty, presented.getValue())
+        val loaded = Any()
+        native.setValue(loaded)
+        assertSame(empty, presented.getValue())
+        mask.setEnabled(false)
+        assertSame(loaded, presented.getValue())
+    }
     interface State {
         fun getValue(): Any?
         fun setValue(value: Any?)

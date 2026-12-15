@@ -16,6 +16,43 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
 class ControlVisibilityManagerTest {
+    @Test fun pauseDoesNotReviveAnUnmeasuredInactivePageAboveItsControls() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val root = FrameLayout(activity)
+        val inactivePage = FrameLayout(activity).apply { visibility = View.GONE; setBackgroundColor(android.graphics.Color.BLACK) }
+        val header = FrameLayout(activity)
+        val search = TextView(activity)
+        root.addView(inactivePage); inactivePage.addView(header); header.addView(search)
+        val manager = ControlVisibilityManager { it() }
+        manager.bind(search, ControlTarget.SEARCH)
+        manager.policy = ControlPolicy(masterEnabled = true, restoreOnPause = true, paused = true, fullClearEnabled = true)
+        repeat(3) { manager.sync(root) }
+        assertEquals(View.GONE, inactivePage.visibility)
+        assertFalse(search.isShown)
+    }
+
+    @Test fun danmakuAddedAfterClearRestoresItsHostAndKeepsSiblingControlsHidden() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val root = FrameLayout(activity)
+        val overlay = FrameLayout(activity).apply { id = android.R.id.content }
+        val controls = TextView(activity)
+        root.addView(overlay); overlay.addView(controls)
+        val manager = ControlVisibilityManager { it() }
+        manager.clearHostNames = setOf("content")
+        manager.policy = ControlPolicy(masterEnabled = true, fullClearEnabled = true, keepDanmaku = true)
+        manager.sync(root)
+        assertEquals(View.INVISIBLE, overlay.visibility)
+        val renderer = com.ixigua.common.meteor.view.DanmakuView(activity)
+        overlay.addView(renderer)
+        repeat(2) { manager.sync(root) }
+        assertEquals(View.VISIBLE, overlay.visibility)
+        assertEquals(View.VISIBLE, renderer.visibility)
+        assertEquals(View.INVISIBLE, controls.visibility)
+        manager.policy = manager.policy.copy(fullClearEnabled = false)
+        manager.sync(root)
+        assertEquals(View.VISIBLE, controls.visibility)
+    }
+
     @Test fun legacySidebarHidesGameRowWithItsIconAndKeepsOtherSectionsAndNonSidebarText() {
         val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
         val root = FrameLayout(activity)

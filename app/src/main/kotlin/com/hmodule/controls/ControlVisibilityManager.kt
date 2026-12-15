@@ -438,6 +438,9 @@ class ControlVisibilityManager(private val mutate: (() -> Unit) -> Unit) {
         repeat(6) {
             val node = parent ?: return
             if (node === root || node.javaClass.name.contains("Recycler") || node.javaClass.name.contains("Pager")) return
+            // GONE ancestors can be inactive pages with no measured size yet. Reviving
+            // them exposes a full-screen backdrop when their first layout completes.
+            if (node.visibility == View.GONE) return
             val dm = node.resources.displayMetrics
             if (node.height > dm.heightPixels * 0.75f || containsVideoSurface(node)) return
             if (node.visibility != View.VISIBLE || node.alpha == 0f || node.translationX != 0f || node.translationY != 0f) {
@@ -486,6 +489,7 @@ class ControlVisibilityManager(private val mutate: (() -> Unit) -> Unit) {
         if (isPlaybackOverlay(view) && !containsVideoSurface(view)) {
             // Keep only the renderer branch; the publish button remains a hidden control.
             if (policy.keepDanmaku && containsPreservedDanmaku(view)) {
+                clearHosts.remove(view)?.let { visibility -> mutate { view.visibility = visibility } }
                 if (view is ViewGroup) for (i in 0 until view.childCount) {
                     val child = view.getChildAt(i)
                     when {
@@ -535,6 +539,7 @@ class ControlVisibilityManager(private val mutate: (() -> Unit) -> Unit) {
     private fun hideAllExceptDanmaku(view: View) {
         if (isDanmakuRenderer(view) || view.tag == MODULE_UI_TAG || containsVideoSurface(view)) return
         if (view is ViewGroup && containsPreservedDanmaku(view)) {
+            clearHosts.remove(view)?.let { visibility -> mutate { view.visibility = visibility } }
             for (index in 0 until view.childCount) {
                 val child = view.getChildAt(index)
                 if (containsPreservedDanmaku(child)) hideAllExceptDanmaku(child)
